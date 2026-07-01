@@ -1,0 +1,19 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Sensitive files
+.env
+*.session
+*.session-journal
+
+# Database
+data/*.sqlite3
+data/exports/

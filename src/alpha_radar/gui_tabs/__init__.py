@@ -1,0 +1,1 @@
+"""AlphaRadar GUI Tabs."""
