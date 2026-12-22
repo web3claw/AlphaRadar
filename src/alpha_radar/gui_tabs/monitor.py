@@ -7,6 +7,7 @@ import gradio as gr
 
 from alpha_radar import config, db
 from alpha_radar.client_manager import get_current_client
+from alpha_radar.keywords import check_keywords
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 
@@ -36,9 +37,15 @@ async def _poll_messages():
     for chat_id in config.TG_TARGET_CHAT_IDS:
         try:
             last_id = _last_msg_ids.get(chat_id, 0)
+            max_seen_id = last_id
+            chat = await client.get_entity(chat_id)
+            chat_title = _get_chat_title(chat)
+
             async for msg in client.iter_messages(chat_id, min_id=last_id, limit=10):
                 if msg.id <= last_id:
                     continue
+                if msg.id > max_seen_id:
+                    max_seen_id = msg.id
 
                 msg_key = f"{chat_id}_{msg.id}"
                 if any(m.get("key") == msg_key for m in _monitor_messages):
@@ -53,11 +60,8 @@ async def _poll_messages():
                     last = getattr(sender, 'last_name', '') or ''
                     sender_name = f"{first} {last}".strip()
 
-                chat = await client.get_entity(chat_id)
-                chat_title = _get_chat_title(chat)
-
                 raw = msg.to_dict() if hasattr(msg, 'to_dict') else None
-                db.insert_message(
+                inserted = db.insert_message(
                     chat_id=chat_id,
                     chat_title=chat_title,
                     message_id=msg.id,
@@ -70,18 +74,30 @@ async def _poll_messages():
                     raw_json=raw,
                 )
 
+                matched = check_keywords(msg.text)
+                if inserted and matched:
+                    for keyword in matched:
+                        db.insert_alert(
+                            chat_id=chat_id,
+                            message_id=msg.id,
+                            keyword=keyword,
+                            text=msg.text,
+                        )
+
                 _monitor_messages.append({
                     "key": msg_key,
                     "chat": chat_title,
                     "sender": sender_name or sender_username or "Unknown",
                     "text": msg.text or "(media)",
                     "time": _format_time(msg.date),
+                    "alerts": matched,
                 })
 
                 if _auto_read:
                     await client.send_read_acknowledge(chat_id)
 
-                _last_msg_ids[chat_id] = msg.id
+            if max_seen_id > last_id:
+                _last_msg_ids[chat_id] = max_seen_id
 
         except Exception as e:
             print(f"Monitor error chat {chat_id}: {e}")
@@ -94,7 +110,8 @@ def _render_messages():
 
     lines = []
     for m in _monitor_messages[-30:]:
-        lines.append(f"**{m['time']}** | `{m['chat']}` | **{m['sender']}**: {m['text']}")
+        alert_tag = f" [ALERT: {', '.join(m['alerts'])}]" if m.get("alerts") else ""
+        lines.append(f"**{m['time']}** | `{m['chat']}` | **{m['sender']}**{alert_tag}: {m['text']}")
     return "\n\n".join(lines)
 
 

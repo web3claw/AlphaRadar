@@ -1,5 +1,7 @@
 """Summarize tab - AI summarization of unread messages."""
 
+import asyncio
+
 import gradio as gr
 
 from alpha_radar import config, db
@@ -15,22 +17,23 @@ DEFAULT_PROMPT = """请用中文总结以下 Telegram 群聊的最近未读消�
 4. 如果有值得关注的链接或项目，请特别标注"""
 
 
-async def _summarize(chat_id: int, prompt: str):
+async def _summarize(chat_id: int, prompt: str, progress=gr.Progress()):
     """Summarize all unread messages from a chat."""
     client = get_current_client()
     if not client:
-        return "Not logged in. Please login first."
+        return "Not logged in. Please login first.", False
 
     if not chat_id:
-        return "Please select a group."
+        return "Please select a group.", False
 
+    progress(0.1, desc="Fetching chat & unread messages...")
     db.init_db()
 
     try:
         chat = await client.get_entity(chat_id)
         chat_title = getattr(chat, 'title', None) or str(chat_id)
     except Exception as e:
-        return f"Error getting chat: {e}"
+        return f"Error getting chat: {e}", False
 
     # Get all messages (no limit - fetch all unread)
     last_msg_id = db.get_last_message_id(chat_id)
@@ -45,7 +48,8 @@ async def _summarize(chat_id: int, prompt: str):
             messages.append(msg)
 
     if not messages:
-        return "No unread messages found."
+        await client.send_read_acknowledge(chat_id, max_id=0, clear_mentions=True)
+        return "No unread messages found.", True
 
     # Prepare messages for summarization
     msg_dicts = []
@@ -81,29 +85,54 @@ async def _summarize(chat_id: int, prompt: str):
         )
 
     try:
-        summary = summarize_messages(chat_title, msg_dicts, custom_prompt=prompt)
-        # Mark all messages as read
-        await client.send_read_acknowledge(chat_id)
-        return f"## {chat_title}\n\n{summary}"
+        # Step 1: Mark messages in the chat as read BEFORE calling the AI
+        progress(0.3, desc="Marking group messages as read...")
+        max_msg_id = max(m.id for m in messages)
+        read_res = await client.send_read_acknowledge(chat_id, max_id=0, clear_mentions=True)
+        print(
+            f"[AI Summary] chat={chat_id} ({chat_title}) fetched={len(messages)} "
+            f"max_msg_id={max_msg_id} marked_read={read_res}",
+            flush=True,
+        )
+
+        # Step 2: Send fetched messages to AI for summarization
+        progress(0.5, desc=f"Summarizing {len(msg_dicts)} messages with AI...")
+        summary = await asyncio.to_thread(summarize_messages, chat_title, msg_dicts, prompt)
+
+        # Step 3: Caller refreshes the group list
+        progress(0.9, desc="Refreshing group list...")
+        return f"## {chat_title}\n\n{summary}", True
     except Exception as e:
-        return f"Summarization error: {e}"
+        return f"Summarization error: {e}", False
 
 
-async def _refresh_chats():
-    """Get all dialogs with unread count."""
+async def _refresh_chats(exclude_chat_id: int | None = None):
+    """Get dialogs with unread messages, sorted descending by unread count."""
     client = get_current_client()
     if not client:
-        return gr.update(choices=[])
+        return gr.update(choices=[], value=None)
 
-    choices = []
+    items: list[tuple[int, tuple[str, str]]] = []
     async for dialog in client.iter_dialogs():
         entity = dialog.entity
         if hasattr(entity, 'megagroup') or hasattr(entity, 'gigagroup') or hasattr(entity, 'chat') or hasattr(entity, 'channel'):
-            name = dialog.name or str(dialog.id)
             unread = dialog.unread_count or 0
-            choices.append(f"{name} ({dialog.id}) [{unread} unread]")
+            if exclude_chat_id and dialog.id == exclude_chat_id:
+                if unread > 0:
+                    print(
+                        f"[AI Summary] Telegram still reports unread={unread} for "
+                        f"just-summarized chat={dialog.id} ({dialog.name}); hiding from list.",
+                        flush=True,
+                    )
+                continue
+            if unread <= 0:
+                continue
+            name = dialog.name or str(dialog.id)
+            label = f"{name} ({dialog.id}) [{unread} unread]"
+            items.append((unread, (label, str(dialog.id))))
 
-    return gr.update(choices=choices)
+    items.sort(key=lambda x: x[0], reverse=True)
+    return gr.update(choices=[choice for _, choice in items], value=None)
 
 
 def create_summarize_tab():
@@ -111,50 +140,50 @@ def create_summarize_tab():
     with gr.TabItem("AI Summary"):
         gr.Markdown("## Summarize Unread Messages")
 
-        refresh_chats_btn = gr.Button("Refresh Chat List", variant="primary")
-        chat_radio = gr.Radio(
-            label="Select Group",
-            choices=[],
-            interactive=True,
-        )
+        with gr.Row():
+            with gr.Column(scale=2):
+                refresh_chats_btn = gr.Button("Refresh Chat List", variant="primary")
+                chat_radio = gr.Radio(
+                    label="Select Group",
+                    choices=[],
+                    interactive=True,
+                    elem_classes=["vertical-radio"],
+                )
+                prompt_box = gr.Textbox(
+                    label="Custom Prompt",
+                    value=DEFAULT_PROMPT,
+                    lines=6,
+                )
+                summarize_btn = gr.Button("Summarize", variant="primary")
 
-        prompt_box = gr.Textbox(
-            label="Custom Prompt",
-            value=DEFAULT_PROMPT,
-            lines=6,
-        )
-
-        summarize_btn = gr.Button("Summarize", variant="primary")
-        summary_output = gr.Markdown(label="Summary")
+            with gr.Column(scale=3):
+                summary_output = gr.Markdown(label="Summary")
 
         refresh_chats_btn.click(
             fn=_refresh_chats,
             outputs=[chat_radio],
+            show_progress="full",
         )
 
         def extract_chat_id(choice):
             if not choice:
                 return 0
             try:
-                # Format: "Name (ID) [N unread]"
-                # Find the ID between parentheses
-                start = choice.index("(") + 1
-                end = choice.index(")")
-                return int(choice[start:end])
-            except:
+                return int(choice)
+            except (ValueError, TypeError):
                 return 0
 
-        async def _do_summarize(chat, prompt):
+        async def _do_summarize(chat, prompt, progress=gr.Progress()):
             chat_id = extract_chat_id(chat)
-            summary = await _summarize(chat_id, prompt)
-            # Refresh chat list after summarizing
-            chat_update = await _refresh_chats()
+            summary, ok = await _summarize(chat_id, prompt, progress=progress)
+            chat_update = await _refresh_chats(exclude_chat_id=chat_id if ok else None)
             return summary, chat_update
 
         summarize_btn.click(
             fn=_do_summarize,
             inputs=[chat_radio, prompt_box],
             outputs=[summary_output, chat_radio],
+            show_progress="full",
         )
 
     return {"chat_radio": chat_radio}

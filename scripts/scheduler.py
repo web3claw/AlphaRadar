@@ -75,6 +75,7 @@ async def fetch_and_summarize():
 
             # Process and save messages
             saved_count = 0
+            msg_dicts = []
             for msg in messages:
                 sender = await msg.get_sender()
                 sender_name = None
@@ -99,19 +100,18 @@ async def fetch_and_summarize():
                 if inserted:
                     saved_count += 1
 
+                msg_dicts.append({
+                    "message_id": msg.id,
+                    "text": msg.text,
+                    "date": msg.date,
+                    "sender_name": sender_name,
+                    "sender_username": sender_username,
+                })
+
             console.print(f"  [green]Saved {saved_count} new messages[/green]")
 
-            # Summarize the unread messages
-            msg_dicts = [
-                {
-                    "message_id": m.id,
-                    "text": m.text,
-                    "date": m.date,
-                    "sender_name": getattr(m, '_sender_name', None),
-                    "sender_username": getattr(m, '_sender_username', None),
-                }
-                for m in messages
-            ]
+            # Summarize the unread messages in chronological order
+            msg_dicts.reverse()
 
             console.print(f"  [cyan]Summarizing {len(messages)} unread messages...[/cyan]")
             summary = summarize_messages(chat_title, msg_dicts)

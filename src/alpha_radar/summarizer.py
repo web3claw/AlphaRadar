@@ -4,11 +4,33 @@ import os
 from openai import OpenAI
 
 
-def get_client() -> OpenAI:
-    """Create OpenAI client with current env settings."""
-    api_base = os.getenv("AI_API_BASE", "https://api.edgefn.net/v1")
-    api_key = os.getenv("AI_API_KEY", "")
-    return OpenAI(base_url=api_base, api_key=api_key)
+def get_client(
+    api_base: str | None = None,
+    api_key: str | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+) -> OpenAI:
+    """Create OpenAI client with current env settings or explicit overrides."""
+    base = (api_base if api_base is not None else os.getenv("AI_API_BASE", "https://api.edgefn.net/v1")).strip()
+    key = (api_key if api_key is not None else os.getenv("AI_API_KEY", "")).strip()
+    kwargs: dict = {"base_url": base, "api_key": key}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if max_retries is not None:
+        kwargs["max_retries"] = max_retries
+    return OpenAI(**kwargs)
+
+
+def fetch_models(api_base: str, api_key: str, timeout: float = 5.0) -> list[str]:
+    """Fetch available model IDs from an OpenAI-compatible /models endpoint."""
+    base = (api_base or "").strip()
+    key = (api_key or "").strip()
+    if not base or not key:
+        return []
+    client = get_client(api_base=base, api_key=key, timeout=timeout, max_retries=0)
+    response = client.models.list()
+    models = sorted({m.id for m in response.data if getattr(m, "id", None)})
+    return models
 
 
 def summarize_messages(chat_title: str, messages: list[dict], custom_prompt: str | None = None) -> str:

@@ -25,7 +25,7 @@ def create_app() -> gr.Blocks:
         gr.Markdown("Telegram group monitor with AI summarization and keyword alerts.")
 
         with gr.Tabs():
-            create_settings_tab()
+            settings_tab = create_settings_tab()
             create_login_tab()
             create_groups_tab()
             create_monitor_tab()
@@ -34,7 +34,12 @@ def create_app() -> gr.Blocks:
             create_export_tab()
             create_analytics_tab()
 
-        # Auto-connect on page load
+        # Auto-connect on page load and populate AI model list if configured
         app.load(fn=_auto_connect)
+        app.load(
+            fn=settings_tab["refresh_models"],
+            inputs=[settings_tab["ai_base"], settings_tab["ai_key"], settings_tab["ai_model"]],
+            outputs=[settings_tab["ai_model"], settings_tab["save_status"]],
+        )
 
     return app
